@@ -47,20 +47,24 @@ public class FrameTxRecentRootAdmissionTests
     [TearDown]
     public void TearDown() => _chain?.Dispose();
 
-    [TestCase(false, false, TestName = "SubmitTx_CommittedTupleThenSelfVerify_IsAccepted")]
-    [TestCase(true, false, TestName = "SubmitTx_ExpiryThenCommittedTupleThenSelfVerify_IsAccepted")]
-    [TestCase(false, true, TestName = "SubmitTx_CommittedTupleThenDeployThenSelfVerify_IsAccepted")]
-    [TestCase(true, true, TestName = "SubmitTx_ExpiryThenCommittedTupleThenDeployThenSelfVerify_IsAccepted")]
-    public async Task SubmitTx_CommittedTupleAheadOfSelfVerification_IsAccepted(bool expiry, bool deploy)
+    // A deploy frame is outside the EIP-8141 public mempool rules, so only FrameTxPaymastersEnabled, which accepts such a
+    // transaction locally, admits one.
+    [TestCase(false, false, false, TestName = "SubmitTx_CommittedTupleThenSelfVerify_IsAccepted")]
+    [TestCase(true, false, false, TestName = "SubmitTx_ExpiryThenCommittedTupleThenSelfVerify_IsAccepted")]
+    [TestCase(false, true, true, TestName = "SubmitTx_CommittedTupleThenDeployThenSelfVerify_IsAcceptedWhilePaymastersAreOn")]
+    [TestCase(true, true, true, TestName = "SubmitTx_ExpiryThenCommittedTupleThenDeployThenSelfVerify_IsAcceptedWhilePaymastersAreOn")]
+    [TestCase(false, true, false, TestName = "SubmitTx_CommittedTupleThenDeployThenSelfVerify_IsRejectedWhilePaymastersAreOff")]
+    public async Task SubmitTx_CommittedTupleAheadOfSelfVerification(bool expiry, bool deploy, bool acceptLocally)
     {
-        await BuildHarness(Eip8272Constants.RecentRootCode.ToArray(), committedSlot: HeadSlot);
+        await BuildHarness(Eip8272Constants.RecentRootCode.ToArray(), committedSlot: HeadSlot, acceptLocally: acceptLocally);
         List<TxFrame> prefix = [];
         if (expiry) prefix.Add(ExpiryFrame());
         prefix.Add(RecentRootFrame(HeadSlot));
         if (deploy) prefix.Add(DeployFrame());
         prefix.Add(SelfVerifyFrame());
 
-        Assert.That(Submit([.. prefix], deploy ? Deployed : Sender), Is.EqualTo(AcceptTxResult.Accepted));
+        Assert.That(Submit([.. prefix], deploy ? Deployed : Sender),
+            Is.EqualTo(deploy && !acceptLocally ? AcceptTxResult.FrameTxUnrecognizedPrefix : AcceptTxResult.Accepted));
     }
 
     // The grammar skips every proof frame before it looks for the recent_root_verify frame, but proof frames lead the
@@ -154,12 +158,12 @@ public class FrameTxRecentRootAdmissionTests
 
     /// <summary>The test node's pool and simulator over a genesis head at <see cref="HeadSlot"/>, its state
     /// carrying <paramref name="recentRootCode"/> and one committed entry at <paramref name="committedSlot"/>.</summary>
-    private async Task BuildHarness(byte[] recentRootCode, ulong committedSlot, byte[]? senderCode = null) =>
+    private async Task BuildHarness(byte[] recentRootCode, ulong committedSlot, byte[]? senderCode = null, bool acceptLocally = false) =>
         _chain = await BasicTestBlockchain.Create(builder =>
         {
             builder.AddSingleton(_specProvider);
             // The first simulation runs cold and can overrun the default timeout on CI.
-            builder.AddSingleton<ITxPoolConfig>(new TxPoolConfig { FrameTxSimulationTimeoutMs = 0, FrameTxMaxVerifyGas = 300_000 });
+            builder.AddSingleton<ITxPoolConfig>(new TxPoolConfig { FrameTxSimulationTimeoutMs = 0, FrameTxMaxVerifyGas = 300_000, FrameTxPaymastersEnabled = acceptLocally });
             builder.WithGenesisPostProcessor((genesis, worldState, specProvider) =>
             {
                 genesis.Header.SlotNumber = HeadSlot;

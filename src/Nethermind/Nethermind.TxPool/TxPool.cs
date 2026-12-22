@@ -324,6 +324,19 @@ namespace Nethermind.TxPool
                         continue;
                     }
 
+                    // EIP-8141: so is a self-paying record outside the public mempool rules (a deploy frame, a separate pay
+                    // frame, a contract verifier) persisted before admission checked them, whatever the flag: its record is
+                    // frameless, so FrameTxPublicMempoolGossipPolicy would announce it. The frames are read from storage
+                    // without the blobs.
+                    if (restored.Transaction.SupportsFrames
+                        && PendingPaymasterCache.KeyFor(restored.Transaction) is null
+                        && _blobTransactions.TryGetValueWithoutBlobs(restored.Hash!, out MempoolTransaction? restoredBody)
+                        && !FrameTxValidation.HasPublicMempoolPrefix(restoredBody.Transaction))
+                    {
+                        _blobTransactions.TryRemove(restored.Hash!);
+                        continue;
+                    }
+
                     // Admission marks a pooled hash as known; a recreated record skipped admission, so peers'
                     // announcements of it would be fetched again and a resubmission rejected as a replacement.
                     _hashCache.SetLongTerm(restored.Hash!);
@@ -420,6 +433,7 @@ namespace Nethermind.TxPool
                 new FrameTxVerifyGasFilter(txPoolConfig, _logger), // after MalformedTxFilter: reads gas limits from an already well-formed frame list
                 new FrameTxPayerlessFilter(_logger), // before FrameTxProofFilter: structural prefix verdicts need no proof work
                 new FrameTxVerifyAfterPrefixFilter(_logger), // after MalformedTxFilter: matches the prefix grammar against an already recovered sender
+                new FrameTxPublicPrefixFilter(txPoolConfig, _logger), // after FrameTxSponsoredFilter, so a sponsored tx is named sponsored; layout only, so before proofs and state
 
                 new TxTypeTxFilter(_transactions,
                     _blobTransactions), // has to be after MalformedTxFilter as it uses the recovered sender
@@ -2315,9 +2329,10 @@ namespace Nethermind.TxPool
                     // it means it was added and immediately evicted - pool was full of better txs
                     // Its Removed already released the reservation, so a tx kept only by the broadcaster
                     // under-counts its payer and its paymaster; accepted, as the broadcaster has no hook to release on.
-                    // A sponsored frame tx is never sent (EIP-8141), so the broadcaster alone does not make it accepted.
+                    // A frame tx outside the public mempool rules is never sent (EIP-8141), so the broadcaster alone does
+                    // not make it accepted.
                     if (!isPersistentBroadcast || tx.CarriesBlobs
-                        || !FrameTxSponsoredGossipPolicy.Instance.ShouldGossipTransaction(tx.Transaction)
+                        || !FrameTxPublicMempoolGossipPolicy.Instance.ShouldGossipTransaction(tx.Transaction)
                         || !_broadcaster.Broadcast(tx, true))
                     {
                         // we are adding only to persistent broadcast - not good enough for standard pool,

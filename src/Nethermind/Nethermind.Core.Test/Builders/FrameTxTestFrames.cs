@@ -52,7 +52,7 @@ public static class FrameTxTestFrames
     }
 
     /// <summary>A proof frame with the given claim and proof.</summary>
-    public static TxFrame Proof(Address verifier, ReadOnlySpan<byte> key, ReadOnlySpan<byte> msg, ReadOnlySpan<byte> proof, ulong gasLimit, FrameFlags flags = FrameFlags.None) =>
+    public static TxFrame Proof(Address? verifier, ReadOnlySpan<byte> key, ReadOnlySpan<byte> msg, ReadOnlySpan<byte> proof, ulong gasLimit, FrameFlags flags = FrameFlags.None) =>
         new(FrameMode.Proof, flags, verifier, gasLimit, UInt256.Zero, ProofData(key, msg, proof));
 
     /// <summary>A leanSPHINCS proof frame's data over <paramref name="msg"/> right-padded to the 40-byte message: an

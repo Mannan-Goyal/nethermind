@@ -7051,6 +7051,64 @@ namespace Nethermind.TxPool.Test
             }
         }
 
+        // The blob pool keeps a frameless record, from which the gossip policy can read only a persisted paymaster. So
+        // even with FrameTxPaymastersEnabled a self-paying blob frame tx outside the public rules is rejected, or it
+        // would be announced.
+        [TestCase(false, TestName = "Self_paying_blob_frame_tx_with_the_public_prefix_is_accepted_while_paymasters_are_on")]
+        [TestCase(true, TestName = "Self_paying_blob_frame_tx_with_a_deploy_frame_is_rejected_while_paymasters_are_on")]
+        public void Self_paying_blob_frame_tx_outside_the_public_rules_is_rejected_while_paymasters_are_on(bool deployFrame)
+        {
+            _txPool = CreatePool(new TxPoolConfig
+            {
+                BlobsSupport = BlobsSupportMode.StorageWithReorgs,
+                PersistentBlobStorageSize = 10,
+                BlobCacheSize = 10,
+                FrameTxPaymastersEnabled = true,
+            }, GetBogotaSpecProvider());
+            EnsureSenderBalance(TestItem.AddressA, UInt256.MaxValue);
+            MempoolTransaction tx = BuildBlobFrameTx(nonce: 0, blobCount: 1, withSidecar: true);
+            if (deployFrame)
+            {
+                tx.Transaction.Frames = [FrameTxTestFrames.Deploy(), .. tx.Transaction.Frames!];
+                tx.Transaction.Hash = tx.Transaction.CalculateHash();
+            }
+
+            Assert.That(_txPool.SubmitTx(tx, TxHandlingOptions.None),
+                Is.EqualTo(deployFrame ? AcceptTxResult.FrameTxUnrecognizedPrefix : AcceptTxResult.Accepted));
+        }
+
+        // A self-paying record outside the public rules, persisted by a version that admitted it, comes back frameless,
+        // so the gossip policy would announce it; the restart drops it, flag on or off. A public one is restored.
+        [Test]
+        public void Restart_drops_a_restored_self_paying_blob_frame_tx_outside_the_public_rules([Values] bool paymasters)
+        {
+            BlobTxStorage blobTxStorage = new();
+            MempoolTransaction selfVerify = BuildBlobFrameTx(nonce: 0, blobCount: 1, withSidecar: true, sender: TestItem.PrivateKeyA);
+            MempoolTransaction deployFrame = BuildBlobFrameTx(nonce: 0, blobCount: 1, withSidecar: true, sender: TestItem.PrivateKeyB);
+            deployFrame.Transaction.Frames = [FrameTxTestFrames.Deploy(), .. deployFrame.Transaction.Frames!];
+            deployFrame.Transaction.Hash = deployFrame.Transaction.CalculateHash();
+            blobTxStorage.Add(selfVerify);
+            blobTxStorage.Add(deployFrame);
+            EnsureSenderBalance(TestItem.AddressA, UInt256.MaxValue);
+            EnsureSenderBalance(TestItem.AddressB, UInt256.MaxValue);
+            _paymastersAdmitted = paymasters;
+
+            _txPool = CreatePool(new TxPoolConfig
+            {
+                BlobsSupport = BlobsSupportMode.StorageWithReorgs,
+                PersistentBlobStorageSize = 10,
+                BlobCacheSize = 10,
+                FrameTxPaymastersEnabled = paymasters,
+            }, GetBogotaSpecProvider(), txStorage: blobTxStorage);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(_txPool.TryGetPendingTransaction(deployFrame.Hash!, out _), Is.False, "the deploy-frame record is not pending");
+                Assert.That(_txPool.TryGetPendingTransaction(selfVerify.Hash!, out _), Is.True, "the self_verify record is");
+                Assert.That(blobTxStorage.GetAll().Select(static tx => tx.Hash), Is.EquivalentTo(new[] { selfVerify.Hash }), "the deploy-frame record is gone from storage too");
+            }
+        }
+
         // A sponsored record persisted by a run with FrameTxPaymastersEnabled must not come back pending, or be
         // announced, once a restart turns the flag off; a self-paying one is restored as before.
         [Test]
@@ -7917,8 +7975,8 @@ namespace Nethermind.TxPool.Test
         {
             _txPool = CreatePool(new TxPoolConfig { BlobsSupport = BlobsSupportMode.StorageWithReorgs, HashCacheSize = 0 }, GetBogotaSpecProvider());
             EnsureSenderBalance(TestItem.AddressA, UInt256.MaxValue);
-            MempoolTransaction pooled = BlobFrameTxWithProof(0x11);
-            MempoolTransaction included = BlobFrameTxWithProof(0x22);
+            MempoolTransaction pooled = BlobFrameTxWithProof(validProof: true);
+            MempoolTransaction included = BlobFrameTxWithProof(validProof: false);
             Hash256 pooledFullHash = FrameTxHash.GetFullHash(pooled.Transaction);
 
             AcceptTxResult added = _txPool.SubmitTx(pooled, TxHandlingOptions.None);
@@ -7926,7 +7984,7 @@ namespace Nethermind.TxPool.Test
             await RaiseBlockAddedToMainAndWaitForNewHead(blockA);
             _stateProvider.IncrementNonce(TestItem.AddressA);
 
-            AcceptTxResult afterInclusion = _txPool.SubmitTx(BlobFrameTxWithProof(0x11), TxHandlingOptions.None);
+            AcceptTxResult afterInclusion = _txPool.SubmitTx(BlobFrameTxWithProof(validProof: true), TxHandlingOptions.None);
             EnsureSenderBalance(TestItem.AddressA, UInt256.MaxValue);
             await RaiseBlockAddedToMainAndWaitForNewHead(Build.A.Block.WithNumber(1).TestObject, blockA);
 
@@ -7940,11 +7998,21 @@ namespace Nethermind.TxPool.Test
             }
         }
 
-        private MempoolTransaction BlobFrameTxWithProof(byte proofFill)
+        // A blob frame tx outside the public rules is refused even with paymasters on, so the proof goes to the protocol
+        // verifier. The variants share the claim and differ only in the proof, which the signature hash elides; only the
+        // pooled one is admitted, so only it needs to verify.
+        private MempoolTransaction BlobFrameTxWithProof(bool validProof)
         {
             MempoolTransaction built = BuildBlobFrameTx(nonce: 0, blobCount: 1, withSidecar: true);
             Transaction tx = built.Transaction;
-            tx.Frames = [FrameTxTestFrames.Proof(TestItem.AddressB, [0x01], [0xab], new byte[65].Select(_ => proofFill).ToArray(), gasLimit: 40_000), .. tx.Frames!];
+            TxFrame proof = FrameTxTestFrames.DigestProof(TestItem.PrivateKeyB, 0x01);
+            if (!validProof)
+            {
+                byte[] data = proof.Data.ToArray();
+                data[^1] ^= 1;
+                proof = new TxFrame(proof.Mode, proof.Flags, proof.Target, proof.GasLimit, proof.Value, data);
+            }
+            tx.Frames = [proof, .. tx.Frames!];
             tx.Hash = tx.CalculateHash();
             return new MempoolTransaction(tx, built.NetworkWrapper);
         }

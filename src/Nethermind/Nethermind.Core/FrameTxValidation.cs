@@ -500,6 +500,30 @@ public static class FrameTxValidation
         && RecognizedPrefixLength(frames, transaction.SenderAddress) is not null;
 
     /// <summary>
+    /// Whether a frame transaction's validation prefix follows the EIP-8141 public mempool structural rules: proof
+    /// frames each targeting a protocol verifier, an optional expiry verifier frame (and EIP-8272 <c>recent_root_verify</c>
+    /// frame), then one <c>VERIFY</c> frame approving execution and payment for the sender.
+    /// </summary>
+    /// <remarks>
+    /// Narrower than <see cref="HasRecognizedValidationPrefix"/>: no deploy frame, no separate pay frame, even one paid
+    /// by the sender, and no contract verifier. A public-mempool rule, not a validity rule.
+    /// </remarks>
+    public static bool HasPublicMempoolPrefix(Transaction transaction)
+    {
+        if (transaction.Frames is not { Length: > 0 } frames) return false;
+
+        Address? sender = transaction.SenderAddress;
+        int proofCount = ProofFrameCount(frames);
+        for (int i = 0; i < proofCount; i++)
+        {
+            if ((frames[i].Target ?? sender) is not { } verifier || !Eip8141Constants.IsProtocolVerifier(verifier)) return false;
+        }
+
+        int next = ProtocolVerifierFrameCount(frames);
+        return next < frames.Length && IsSelfVerifyFrame(frames[next], sender);
+    }
+
+    /// <summary>
     /// The number of leading frames forming a validation prefix EIP-8141 recognizes for the public
     /// mempool, or <c>null</c> when the layout matches none of them.
     /// </summary>

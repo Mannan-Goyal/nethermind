@@ -532,6 +532,48 @@ public class FrameTxValidationTests
         Assert.That(FrameTxValidation.HasMisplacedRecentRootVerifyFrame(tx), Is.EqualTo(expected));
     }
 
+    /// <summary>EIP-8141 Mempool, Structural Rules: proof frames to protocol verifiers, an optional expiry verifier frame,
+    /// then one VERIFY frame with flags <c>0x3</c> targeting the sender. Each rejected case differs from an accepted one in one frame.</summary>
+    private static IEnumerable<TestCaseData> PublicMempoolPrefixCases()
+    {
+        static TestCaseData Prefix(string name, bool expected, params TxFrame[] frames) =>
+            new TestCaseData(frames, expected).SetName($"HasPublicMempoolPrefix_{name}");
+
+        TxFrame contractVerifierProof = new(FrameMode.Proof, FrameFlags.None, TestItem.AddressD, gasLimit: 3_100, UInt256.Zero, ProofData(0x01, 0x00));
+        TxFrame senderVerifierProof = new(FrameMode.Proof, FrameFlags.None, target: null, gasLimit: 3_100, UInt256.Zero, ProofData(0x01, 0x00));
+
+        yield return Prefix("SelfVerify_IsTrue", true, SelfVerifyFrame());
+        yield return Prefix("SelfVerifyNamingTheSender_IsTrue", true, Frame(FrameMode.Verify, FrameFlags.ApproveExecutionAndPayment, TestItem.AddressA));
+        yield return Prefix("ProtocolVerifierProofsExpiryAndRecentRoot_IsTrue", true,
+            ProofFrame(), FrameTxTestFrames.LeanSphincsProof(default), ExpiryFrame(), RecentRootFrame(), SelfVerifyFrame());
+
+        // Single 0x3 VERIFY frame: a separate pay frame is out even when the sender pays.
+        yield return Prefix("OnlyVerifyAndPayBySender_IsFalse", false,
+            Frame(FrameMode.Verify, FrameFlags.ApproveExecution), Frame(FrameMode.Verify, FrameFlags.ApprovePayment, TestItem.AddressA));
+        yield return Prefix("OnlyVerifyAndPayBySponsor_IsFalse", false,
+            Frame(FrameMode.Verify, FrameFlags.ApproveExecution), Frame(FrameMode.Verify, FrameFlags.ApprovePayment, TestItem.AddressC));
+        yield return Prefix("PayOnlyBySender_IsFalse", false, Frame(FrameMode.Verify, FrameFlags.ApprovePayment));
+
+        // No deploy frame.
+        yield return Prefix("DeployFrameAheadOfSelfVerify_IsFalse", false, Frame(target: TestItem.AddressD), SelfVerifyFrame());
+        yield return Prefix("DeployFrameBehindTheProofs_IsFalse", false, ProofFrame(), Frame(target: TestItem.AddressD), SelfVerifyFrame());
+
+        // Proof frames target protocol verifiers only.
+        yield return Prefix("ContractVerifierProof_IsFalse", false, contractVerifierProof, SelfVerifyFrame());
+        yield return Prefix("ContractVerifierBehindAProtocolVerifier_IsFalse", false, ProofFrame(), contractVerifierProof, SelfVerifyFrame());
+        yield return Prefix("ProofWithANullTargetResolvingToTheSender_IsFalse", false, senderVerifierProof, SelfVerifyFrame());
+
+        yield return Prefix("NoVerifyFrame_IsFalse", false, ExpiryFrame());
+    }
+
+    [TestCaseSource(nameof(PublicMempoolPrefixCases))]
+    public void HasPublicMempoolPrefix_FollowsTheStructuralRules(TxFrame[] frames, bool expected)
+    {
+        Transaction tx = CreateValidFrameTx(t => t.Frames = frames);
+
+        Assert.That(FrameTxValidation.HasPublicMempoolPrefix(tx), Is.EqualTo(expected));
+    }
+
     [TestCase(false, true, TestName = "TryGetRecentRootTuples_BehindTheExpiryFrame_ReadsTheTuples")]
     [TestCase(true, false, TestName = "TryGetRecentRootTuples_BehindTheSelfVerifyFrame_FindsNone")]
     public void TryGetRecentRootTuples_ReadsOnlyTheAdmittedPosition(bool behindSelfVerify, bool expected)

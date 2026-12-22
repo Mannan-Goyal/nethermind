@@ -196,8 +196,8 @@ namespace Nethermind.Network.P2P.Subprotocols.Eth.V65
 
                     int txSize;
                     MempoolTransaction? responseTx = null;
-                    // EIP-8141 counts this response as gossip, so a sponsored frame tx kept local is not served. Only
-                    // the decoded branch can hold one: the encoded one serves full type-3 transactions alone.
+                    // EIP-8141 counts this response as gossip, so a frame tx accepted outside the public mempool is not
+                    // served. Only the decoded branch can hold one: the encoded one serves full type-3 transactions alone.
                     if (TryGetEncodedPooledTransactionToServe(hash, out IOwnedReadOnlyList<byte>? encodedTx, out bool unservable))
                     {
                         txSize = encodedTx.Count;
@@ -205,7 +205,7 @@ namespace Nethermind.Network.P2P.Subprotocols.Eth.V65
                     else if (!unservable
                         && TryGetPooledTransactionToServe(hash, out responseTx)
                         && CanServePooledTransaction(responseTx)
-                        && FrameTxSponsoredGossipPolicy.Instance.ShouldGossipTransaction(responseTx.Transaction))
+                        && FrameTxPublicMempoolGossipPolicy.Instance.ShouldGossipTransaction(responseTx.Transaction))
                     {
                         txSize = responseTx.GetLength();
                     }

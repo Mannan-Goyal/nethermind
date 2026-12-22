@@ -227,6 +227,24 @@ namespace Nethermind.Network.Test.P2P.Subprotocols.Eth.V62
         }
 
         [Test]
+        public void Unrecognized_frame_tx_prefixes_throttle_but_never_disconnect()
+        {
+            // A peer not yet on the EIP-8141 public mempool rules relays shapes this node only declines to propagate,
+            // a policy rejection that must not disconnect it; a flood of them is still throttled. One past the flood
+            // threshold, so the same volume disconnects for any other rejection.
+            for (int i = 0; i < 6001; i++)
+            {
+                _controller.Report(AcceptTxResult.FrameTxUnrecognizedPrefix);
+            }
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(_controller.IsDowngraded, Is.True);
+                _session.DidNotReceiveWithAnyArgs().InitiateDisconnect(DisconnectReason.TxFlooding, null!);
+            }
+        }
+
+        [Test]
         public void Spent_peer_validation_budget_disconnects_a_flooding_peer()
         {
             // The peer's own failing validations spent the budget, so its drops count like any other rejection.

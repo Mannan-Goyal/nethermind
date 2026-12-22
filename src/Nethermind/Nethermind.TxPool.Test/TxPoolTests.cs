@@ -5962,6 +5962,100 @@ namespace Nethermind.TxPool.Test
             }
         }
 
+        /// <summary>The frames each case puts behind the sender's secp256k1 proof; only the first is in the public mempool.</summary>
+        public enum PrefixShape { SelfVerify, OnlyVerifyAndPayBySender, DeployFrame, ContractVerifierProof, ProofVerifiedByTheSender }
+
+        private static TxFrame[] FramesOf(PrefixShape shape) => shape switch
+        {
+            PrefixShape.SelfVerify => [SelfVerifyPrefixFrame()],
+            PrefixShape.OnlyVerifyAndPayBySender => [FrameTxTestFrames.OnlyVerify(gasLimit: 60_000), FrameTxTestFrames.Pay(TestItem.PrivateKeyA.Address, gasLimit: 0)],
+            PrefixShape.DeployFrame => [FrameTxTestFrames.Deploy(), SelfVerifyPrefixFrame()],
+            PrefixShape.ContractVerifierProof => [FrameTxTestFrames.Proof(TestItem.AddressD, TestItem.AddressA.Bytes, default, new byte[Eip8141Constants.Secp256k1ProofLength], gasLimit: 10_000), SelfVerifyPrefixFrame()],
+            PrefixShape.ProofVerifiedByTheSender => [FrameTxTestFrames.Proof(null, TestItem.AddressA.Bytes, default, new byte[Eip8141Constants.Secp256k1ProofLength], gasLimit: 10_000), SelfVerifyPrefixFrame()],
+            _ => throw new ArgumentOutOfRangeException(nameof(shape)),
+        };
+
+        // EIP-8141 Mempool, Structural Rules. The sender pays in every shape, so FrameTxSponsoredFilter lets each through;
+        // the layout alone rejects them, ahead of proofs and simulation.
+        [TestCase(PrefixShape.SelfVerify, TestName = "SubmitTx_SelfVerifyPrefix_IsAdmittedWhilePaymastersAreOff")]
+        [TestCase(PrefixShape.OnlyVerifyAndPayBySender, TestName = "SubmitTx_SeparatePayFrameBySender_IsRejectedWhilePaymastersAreOff")]
+        [TestCase(PrefixShape.DeployFrame, TestName = "SubmitTx_DeployFrame_IsRejectedWhilePaymastersAreOff")]
+        [TestCase(PrefixShape.ContractVerifierProof, TestName = "SubmitTx_ContractVerifierProof_IsRejectedWhilePaymastersAreOff")]
+        [TestCase(PrefixShape.ProofVerifiedByTheSender, TestName = "SubmitTx_ProofVerifiedByTheSender_IsRejectedWhilePaymastersAreOff")]
+        public void SubmitTx_WhilePaymastersAreOff_AdmitsOnlyThePublicPrefixShape(PrefixShape shape)
+        {
+            _paymastersAdmitted = false;
+            IFrameTxPrefixSimulator simulator = CreatePoolWithSimulator(FrameTxSimulationResult.Accept(TestItem.PrivateKeyA.Address));
+            Transaction tx = SignedFrameTx(FramesOf(shape));
+            bool isPublic = shape == PrefixShape.SelfVerify;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(_txPool!.SubmitTx(tx, TxHandlingOptions.None), Is.EqualTo(isPublic ? AcceptTxResult.Accepted : AcceptTxResult.FrameTxUnrecognizedPrefix));
+                if (!isPublic) simulator.DidNotReceive().Simulate(Arg.Any<Transaction>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>(), Arg.Any<Func<bool>>());
+            }
+        }
+
+        // The verdict reads the layout alone, so it comes before proof verification: a shape outside the rules whose
+        // sender proof does not hold is still named for its shape, and never simulated.
+        [Test]
+        public void SubmitTx_DeployFrameWithBadSenderProof_IsRejectedBeforeProofsAndSimulationWhilePaymastersAreOff()
+        {
+            _paymastersAdmitted = false;
+            IFrameTxPrefixSimulator simulator = CreatePoolWithSimulator(FrameTxSimulationResult.Accept(TestItem.PrivateKeyA.Address));
+            Transaction tx = SignedFrameTx(FramesOf(PrefixShape.DeployFrame), FrameSignatureDefect.ForeignSigner);
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(_txPool!.SubmitTx(tx, TxHandlingOptions.None), Is.EqualTo(AcceptTxResult.FrameTxUnrecognizedPrefix));
+                simulator.DidNotReceive().Simulate(Arg.Any<Transaction>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>(), Arg.Any<Func<bool>>());
+            }
+        }
+
+        // With the flag on, a self-paying tx outside the public rules is accepted like a sponsored one, and like it never
+        // sent to a peer.
+        [TestCase(PrefixShape.SelfVerify, TestName = "SubmitTx_SelfVerifyPrefix_IsGossipedWhilePaymastersAreOn")]
+        [TestCase(PrefixShape.OnlyVerifyAndPayBySender, TestName = "SubmitTx_SeparatePayFrameBySender_IsAdmittedButNotGossipedWhilePaymastersAreOn")]
+        [TestCase(PrefixShape.DeployFrame, TestName = "SubmitTx_DeployFrame_IsAdmittedButNotGossipedWhilePaymastersAreOn")]
+        [TestCase(PrefixShape.ContractVerifierProof, TestName = "SubmitTx_ContractVerifierProof_IsAdmittedButNotGossipedWhilePaymastersAreOn")]
+        public void SubmitTx_WhilePaymastersAreOn_GossipsOnlyThePublicPrefixShape(PrefixShape shape)
+        {
+            CreatePoolWithSimulator(FrameTxSimulationResult.Accept(TestItem.PrivateKeyA.Address), gossipPolicy: new FrameTxPublicMempoolGossipPolicy());
+            ITxPoolPeer peer = GetPeer(TestItem.PublicKeyB);
+            _txPool!.AddPeer(peer);
+            Transaction tx = SignedFrameTx(FramesOf(shape));
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(_txPool.SubmitTx(tx, TxHandlingOptions.PersistentBroadcast), Is.EqualTo(AcceptTxResult.Accepted));
+                peer.Received(shape == PrefixShape.SelfVerify ? 1 : 0).SendNewTransaction(tx);
+            }
+        }
+
+        // A tx the full pool evicts on arrival counts as accepted only because the broadcaster keeps announcing it, so one
+        // outside the public rules, never announced, is too cheap to compete instead.
+        [TestCase(PrefixShape.SelfVerify, TestName = "SubmitTx_SelfVerifyPrefix_EvictedOnArrival_IsKeptForBroadcast")]
+        [TestCase(PrefixShape.OnlyVerifyAndPayBySender, TestName = "SubmitTx_SeparatePayFrameBySender_EvictedOnArrival_IsFeeTooLowToCompete")]
+        [TestCase(PrefixShape.DeployFrame, TestName = "SubmitTx_DeployFrame_EvictedOnArrival_IsFeeTooLowToCompete")]
+        [TestCase(PrefixShape.ContractVerifierProof, TestName = "SubmitTx_ContractVerifierProof_EvictedOnArrival_IsFeeTooLowToCompete")]
+        public void SubmitTx_EvictedOnArrival_IsKeptForBroadcastOnlyInThePublicPrefixShape(PrefixShape shape)
+        {
+            CreatePoolWithSimulator(FrameTxSimulationResult.Accept(TestItem.PrivateKeyA.Address), config: new TxPoolConfig { FrameTxMaxVerifyGas = 0, Size = 1 },
+                gossipPolicy: new FrameTxPublicMempoolGossipPolicy());
+            Transaction better = Build.A.Transaction.WithGasPrice(1000.GWei).SignedAndResolved(_ethereumEcdsa, TestItem.PrivateKeyB).TestObject;
+            EnsureSenderBalance(better);
+            Assert.That(_txPool!.SubmitTx(better, TxHandlingOptions.None), Is.EqualTo(AcceptTxResult.Accepted));
+            Transaction tx = SignedFrameTx(FramesOf(shape));
+            bool isPublic = shape == PrefixShape.SelfVerify;
+
+            using (Assert.EnterMultipleScope())
+            {
+                Assert.That(_txPool.SubmitTx(tx, TxHandlingOptions.PersistentBroadcast),
+                    Is.EqualTo(isPublic ? AcceptTxResult.Accepted : AcceptTxResult.FeeTooLowToCompete));
+                Assert.That(_txPool.GetOwnPendingTransactions().Select(static own => own.Transaction), isPublic ? Is.EqualTo(new[] { tx }) : Is.Empty);
+            }
+        }
+
         // With the flag on a sponsored tx is accepted, but EIP-8141 lets it stay only local or private, so it is never
         // sent to a peer; a self-paying one still is.
         [TestCase(true, TestName = "SubmitTx_SponsoredFrameTx_IsAdmittedButNotGossipedWhilePaymastersAreOn")]
@@ -5969,7 +6063,7 @@ namespace Nethermind.TxPool.Test
         public void SubmitTx_WhilePaymastersAreOn_GossipsOnlySelfPayingFrameTxs(bool sponsored)
         {
             Address payer = sponsored ? TestItem.AddressD : TestItem.PrivateKeyA.Address;
-            CreatePoolWithSimulator(FrameTxSimulationResult.Accept(payer), gossipPolicy: new FrameTxSponsoredGossipPolicy());
+            CreatePoolWithSimulator(FrameTxSimulationResult.Accept(payer), gossipPolicy: new FrameTxPublicMempoolGossipPolicy());
             ITxPoolPeer peer = GetPeer(TestItem.PublicKeyB);
             _txPool!.AddPeer(peer);
             Transaction tx = sponsored
@@ -5992,7 +6086,7 @@ namespace Nethermind.TxPool.Test
         {
             Address payer = sponsored ? TestItem.AddressD : TestItem.PrivateKeyA.Address;
             CreatePoolWithSimulator(FrameTxSimulationResult.Accept(payer), config: new TxPoolConfig { FrameTxMaxVerifyGas = 0, Size = 1 },
-                gossipPolicy: new FrameTxSponsoredGossipPolicy());
+                gossipPolicy: new FrameTxPublicMempoolGossipPolicy());
             Transaction better = Build.A.Transaction.WithGasPrice(1000.GWei).SignedAndResolved(_ethereumEcdsa, TestItem.PrivateKeyB).TestObject;
             EnsureSenderBalance(better);
             Assert.That(_txPool!.SubmitTx(better, TxHandlingOptions.None), Is.EqualTo(AcceptTxResult.Accepted));
@@ -6019,7 +6113,7 @@ namespace Nethermind.TxPool.Test
         public void SubmitTx_SponsoredReplacement_StopsBroadcastingTheReplacedTx()
         {
             IFrameTxPrefixSimulator simulator = CreatePoolWithSimulator(FrameTxSimulationResult.Accept(TestItem.PrivateKeyA.Address),
-                gossipPolicy: new FrameTxSponsoredGossipPolicy());
+                gossipPolicy: new FrameTxPublicMempoolGossipPolicy());
             Transaction selfPaying = SelfPayingFrameTx(nonce: 0, feePerGas: 1_000_000_000);
             Transaction sponsored = SponsoredFrameTx(TestItem.PrivateKeyA, TestItem.PrivateKeyD, feePerGas: 2.GWei);
             EnsureSenderBalance(TestItem.PrivateKeyA.Address, MaxCostOf(selfPaying));

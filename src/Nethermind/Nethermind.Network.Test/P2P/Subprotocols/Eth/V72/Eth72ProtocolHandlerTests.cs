@@ -7923,27 +7923,31 @@ public class Eth72ProtocolHandlerTests
         }
     }
 
-    // EIP-8141 lets a node keep a sponsored frame tx local, and names a PooledTransactions response as gossip, so a peer
-    // that learns its hash elsewhere is not served it; the self-paying one in the same request still is.
+    public enum WithheldShape { PaidByPaymaster, SeparatePayFrameBySender, DeployFrame }
+
+    // EIP-8141 lets a node keep a frame tx outside the public mempool rules local, and names a PooledTransactions
+    // response as gossip, so a peer that learns its hash elsewhere is not served it; the public one in the same request
+    // still is.
     [Test]
-    public async Task should_not_serve_a_sponsored_frame_tx_in_pooled_transactions_response()
+    public async Task should_not_serve_a_frame_tx_outside_the_public_mempool_in_pooled_transactions_response([Values] WithheldShape shape)
     {
         Transaction selfPaying = FrameTx(TestItem.PrivateKeyA, validationGas: 100_000);
-        Transaction sponsored = FrameTx(TestItem.PrivateKeyB);
-        sponsored.Frames =
-        [
-            new TxFrame(FrameMode.Verify, FrameFlags.ApproveExecution, target: null, gasLimit: 100_000, value: default, Array.Empty<byte>()),
-            new TxFrame(FrameMode.Verify, FrameFlags.ApprovePayment, TestItem.AddressD, gasLimit: 0, value: default, Array.Empty<byte>()),
-        ];
-        sponsored.Hash = sponsored.CalculateHash();
+        Transaction withheld = FrameTx(TestItem.PrivateKeyB);
+        withheld.Frames = shape switch
+        {
+            WithheldShape.PaidByPaymaster => [FrameTxTestFrames.OnlyVerify(gasLimit: 100_000), FrameTxTestFrames.Pay(TestItem.AddressD, gasLimit: 0)],
+            WithheldShape.SeparatePayFrameBySender => [FrameTxTestFrames.OnlyVerify(gasLimit: 100_000), FrameTxTestFrames.Pay(TestItem.PrivateKeyB.Address, gasLimit: 0)],
+            _ => [FrameTxTestFrames.Deploy(), FrameTxTestFrames.SelfVerify(gasLimit: 100_000)],
+        };
+        withheld.Hash = withheld.CalculateHash();
         _transactionPool.TryGetPendingTransactionWithoutBlobs(Arg.Any<ValueHash256>(), out Arg.Any<MempoolTransaction?>())
             .Returns(x =>
             {
-                x[1] = x.ArgAt<ValueHash256>(0) == sponsored.Hash!.ValueHash256 ? new MempoolTransaction(sponsored, null) : new MempoolTransaction(selfPaying, null);
+                x[1] = x.ArgAt<ValueHash256>(0) == withheld.Hash!.ValueHash256 ? new MempoolTransaction(withheld, null) : new MempoolTransaction(selfPaying, null);
                 return true;
             });
 
-        using GetPooledTransactionsMessage request = new(new[] { sponsored.Hash, selfPaying.Hash! }.Select(static h => h.ValueHash256).ToArray().ToPooledList());
+        using GetPooledTransactionsMessage request = new(new[] { withheld.Hash, selfPaying.Hash! }.Select(static h => h.ValueHash256).ToArray().ToPooledList());
         using PooledTransactionsMessage65 response = await _handler.FulfillPooledTransactionsRequest(request.EthMessage, CancellationToken.None);
 
         Assert.That(response.Transactions.Select(static tx => tx.Transaction), Is.EqualTo(new[] { selfPaying }));
@@ -7958,7 +7962,8 @@ public class Eth72ProtocolHandlerTests
             .MempoolTestObject;
         Transaction tx = mempoolTx.Transaction;
         tx.Type = TxType.FrameTx;
-        tx.Frames = [];
+        // The public mempool prefix, or the pooled response withholds it.
+        tx.Frames = [FrameTxTestFrames.SelfVerify()];
         tx.Hash = tx.CalculateHash();
         return mempoolTx;
     }

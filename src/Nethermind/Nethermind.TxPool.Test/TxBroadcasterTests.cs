@@ -976,7 +976,7 @@ public class TxBroadcasterTests
     [Test]
     public void Withholds_frame_tx_paid_by_a_paymaster([Values] bool lightRecord)
     {
-        FrameTxSponsoredGossipPolicy gossipPolicy = new();
+        FrameTxPublicMempoolGossipPolicy gossipPolicy = new();
         Transaction FrameTx(params TxFrame[] frames)
         {
             Transaction tx = new() { Type = TxType.FrameTx, SenderAddress = TestItem.AddressA, Frames = frames };
@@ -1002,7 +1002,7 @@ public class TxBroadcasterTests
     [Test]
     public void Withheld_tx_takes_no_rebroadcast_slot()
     {
-        _broadcaster = new TxBroadcaster(_comparer, TimerFactory.Default, _txPoolConfig, _headInfo, _logManager, new FrameTxSponsoredGossipPolicy());
+        _broadcaster = new TxBroadcaster(_comparer, TimerFactory.Default, _txPoolConfig, _headInfo, _logManager, new FrameTxPublicMempoolGossipPolicy());
         _headInfo.CurrentBaseFee = 0.GWei;
         Transaction ordinary = Build.A.Transaction.WithGasPrice(1.GWei).SignedAndResolved(_ethereumEcdsa, TestItem.PrivateKeyB).TestObject;
         Transaction sponsored = new()

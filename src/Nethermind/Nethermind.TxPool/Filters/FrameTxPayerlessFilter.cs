@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Demerzel Solutions Limited
 // SPDX-License-Identifier: LGPL-3.0-only
 
+using System.Threading;
 using Nethermind.Core;
 using Nethermind.Logging;
 
@@ -23,7 +24,7 @@ internal sealed class FrameTxPayerlessFilter(ILogger logger) : IIncomingTxFilter
 
         if (FrameTxValidation.HasRecognizedValidationPrefix(tx.Transaction)) return AcceptTxResult.Accepted;
 
-        Metrics.PendingTransactionsFrameTxUnrecognizedPrefix++;
+        Interlocked.Increment(ref Metrics.PendingTransactionsFrameTxUnrecognizedPrefix);
         if (logger.IsTrace) logger.Trace($"Skipped adding frame transaction {tx.Hash}, its validation prefix is unrecognized.");
         return AcceptTxResult.FrameTxUnrecognizedPrefix;
     }
